@@ -17,109 +17,83 @@ TwoWire I2C_MPU = TwoWire(1);
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &I2C_OLED, OLED_RESET);
 
 // --- PIN DEFINITIONS ---
-const int LEFT_CLICK_PIN = 18;  // GPIO for the left click touch sensor
-const int RIGHT_CLICK_PIN = 19; // GPIO for the right click touch sensor
-// OLED pins
-const int OLED_SDA_PIN = 16;    // OLED SDA pin
-const int OLED_SCL_PIN = 17;    // OLED SCL pin
-// MPU6050 pins
-const int MPU_SDA_PIN = 21;     // MPU6050 SDA pin
-const int MPU_SCL_PIN = 22;     // MPU6050 SCL pin
+const int LEFT_CLICK_PIN = 18;
+const int RIGHT_CLICK_PIN = 19;
+const int SCROLL_TOUCH_PIN = 5;
+const int DWELL_TOUCH_PIN = 23;
+const int OLED_SDA_PIN = 16;
+const int OLED_SCL_PIN = 17;
+const int MPU_SDA_PIN = 21;
+const int MPU_SCL_PIN = 22;
 
-// Create an MPU6050 object and a BLE Mouse object
+// Create MPU6050 and BLE Mouse objects
 Adafruit_MPU6050 mpu;
 BleMouse bleMouse("ESP32 Air Mouse", "ESP32", 100);
 
-// Sensitivity for cursor movement
+// Sensitivity settings
 const int MOUSE_SENSITIVITY = 10;
+const int SCROLL_SENSITIVITY = 3;
 
-// Track button states
+// Button states
 bool isLeftPressed = false;
 bool isRightPressed = false;
 
-// Track last connection state
+// Scroll mode
+bool isScrollMode = false;
+bool wasScrollTouched = false;
+
+// Dwell click
+bool isDwelling = false;
+bool wasDwellTouched = false;
+unsigned long dwellStartTime = 0;
+const unsigned long DWELL_TIME = 800;
+const unsigned long COOLDOWN_TIME = 300;
+unsigned long lastDwellClick = 0;
+bool dwellClickTriggered = false;
+
+// Connection tracking
 bool wasConnected = false;
 
-// Display and animation timing
+// Display timing
 unsigned long lastDisplayUpdate = 0;
-const unsigned long DISPLAY_UPDATE_INTERVAL = 100; // Faster for smooth animations
+const unsigned long DISPLAY_UPDATE_INTERVAL = 50;
 
 // Idle detection
 unsigned long lastActivity = 0;
-const unsigned long IDLE_TIMEOUT = 5000; // 5 seconds of no activity = idle
+const unsigned long IDLE_TIMEOUT = 5000;
 bool isIdle = false;
 
 // Animation variables
 unsigned long animationTimer = 0;
 int animationFrame = 0;
 
-// Coolie logo animation variables
-int coolieStage = 0; // 0=C, 1=O, 2=O, 3=L, 4=I, 5=E, 6=full logo
-unsigned long coolieTimer = 0;
-const unsigned long COOLIE_STAGE_DURATION = 800; // Each letter appears every 800ms
-int sparkleX[5], sparkleY[5]; // Sparkle effects
-bool sparkleActive[5];
-
-// Display mode
-enum DisplayMode {
-  STATUS_MODE,    // Show connection status and controls
-  COOLIE_MODE     // Show Coolie logo animation
-};
-DisplayMode currentMode = STATUS_MODE;
+// UI fade effects
+int leftClickFade = 0;
+int rightClickFade = 0;
+unsigned long lastLeftClick = 0;
+unsigned long lastRightClick = 0;
 
 void setup() {
   Serial.begin(115200);  
-  Serial.println("Booting ESP32 Air Mouse...");
+  Serial.println("Booting ESP32 Air Mouse with Aesthetic UI...");
   
-  // --- I2C SETUP ---
-  // Initialize OLED I2C on pins 16, 17
+  // Initialize I2C buses
   I2C_OLED.begin(OLED_SDA_PIN, OLED_SCL_PIN, 400000);
-  
-  // Initialize MPU6050 I2C on pins 21, 22
   I2C_MPU.begin(MPU_SDA_PIN, MPU_SCL_PIN, 400000);
   
-  // --- OLED DISPLAY SETUP ---
+  // Initialize OLED
   if(!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
     Serial.println("❌ OLED allocation failed");
-    // Continue without OLED if it fails
   } else {
     Serial.println("✅ OLED Found!");
-    display.clearDisplay();
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.println("ESP32 Air Mouse");
-    display.println("Starting...");
-    display.display();
-    delay(1000);
+    showBootScreen();
   }
   
-  // Initialize sparkles for Coolie animation
-  for(int i = 0; i < 5; i++) {
-    sparkleX[i] = random(20, 108);
-    sparkleY[i] = random(20, 50);
-    sparkleActive[i] = false;
-  }
-  
-  // --- SENSOR SETUP ---
+  // Initialize MPU6050
   Serial.println("Looking for MPU6050...");
-  if (!mpu.begin(0x68, &I2C_MPU)) {  // Specify address and I2C bus
+  if (!mpu.begin(0x68, &I2C_MPU)) {
     Serial.println("❌ Failed to find MPU6050 chip");
-    Serial.println("Check wiring:");
-    Serial.println("MPU6050 VCC -> 3.3V");
-    Serial.println("MPU6050 GND -> GND");
-    Serial.println("MPU6050 SDA -> GPIO 21");
-    Serial.println("MPU6050 SCL -> GPIO 22");
-    
-    if(display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
-      display.clearDisplay();
-      display.setCursor(0, 0);
-      display.println("ERROR:");
-      display.println("MPU6050 not found!");
-      display.println("Check wiring:");
-      display.println("SDA -> GPIO 21");
-      display.println("SCL -> GPIO 22");
-      display.display();
-    }
+    showErrorScreen();
     while (1) { delay(10); }
   }
   Serial.println("✅ MPU6050 Found!");
@@ -129,37 +103,121 @@ void setup() {
   mpu.setGyroRange(MPU6050_RANGE_500_DEG);
   mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
   
-  // --- BUTTON SETUP ---
+  // Setup pins
   pinMode(LEFT_CLICK_PIN, INPUT);
   pinMode(RIGHT_CLICK_PIN, INPUT);
+  pinMode(SCROLL_TOUCH_PIN, INPUT);
+  pinMode(DWELL_TOUCH_PIN, INPUT);
   
-  // --- BLE SETUP ---
+  // Start BLE
   Serial.println("🔵 Starting BLE Mouse...");
   bleMouse.begin();
   
+  Serial.println("✅ Setup Complete!");
   updateDisplay();
 }
 
-void initCoolieAnimation() {
-  coolieStage = 0;
-  coolieTimer = millis();
-  for(int i = 0; i < 5; i++) {
-    sparkleX[i] = random(20, 108);
-    sparkleY[i] = random(20, 50);
-    sparkleActive[i] = false;
+void showBootScreen() {
+  display.clearDisplay();
+  
+  // Title with style
+  display.setTextSize(2);
+  display.setCursor(12, 10);
+  display.println("ESP32");
+  
+  display.setTextSize(1);
+  display.setCursor(20, 30);
+  display.println("AIR  MOUSE");
+  
+  // Decorative lines
+  display.drawLine(10, 45, 118, 45, SSD1306_WHITE);
+  display.drawLine(10, 47, 118, 47, SSD1306_WHITE);
+  
+  display.setCursor(35, 52);
+  display.println("v2.0");
+  
+  display.display();
+  delay(2000);
+}
+
+void showErrorScreen() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("ERROR:");
+  display.println("MPU6050 not found!");
+  display.println("");
+  display.println("Check wiring:");
+  display.println("SDA -> GPIO 21");
+  display.println("SCL -> GPIO 22");
+  display.display();
+}
+
+void handleScrollMode() {
+  bool scrollTouched = digitalRead(SCROLL_TOUCH_PIN) == HIGH;
+  
+  if(scrollTouched && !wasScrollTouched) {
+    isScrollMode = true;
+    lastActivity = millis();
+    Serial.println("🔄 Scroll Mode ENABLED");
   }
+  
+  if(!scrollTouched && wasScrollTouched) {
+    isScrollMode = false;
+    Serial.println("🔄 Scroll Mode DISABLED");
+  }
+  
+  wasScrollTouched = scrollTouched;
+}
+
+void handleDwellClick() {
+  bool dwellTouched = digitalRead(DWELL_TOUCH_PIN) == HIGH;
+  unsigned long currentTime = millis();
+  bool inCooldown = (currentTime - lastDwellClick) < COOLDOWN_TIME;
+  
+  if(dwellTouched && !wasDwellTouched && !inCooldown) {
+    isDwelling = true;
+    dwellStartTime = currentTime;
+    dwellClickTriggered = false;
+    lastActivity = currentTime;
+    Serial.println("⏱️ Dwell Click started...");
+  }
+  
+  if(isDwelling && dwellTouched) {
+    unsigned long elapsedTime = currentTime - dwellStartTime;
+    
+    if(elapsedTime >= DWELL_TIME && !dwellClickTriggered) {
+      if(bleMouse.isConnected()) {
+        bleMouse.click(MOUSE_LEFT);
+        Serial.println("✅ Dwell Click TRIGGERED!");
+      }
+      dwellClickTriggered = true;
+      lastDwellClick = currentTime;
+      isDwelling = false;
+    }
+  }
+  
+  if(!dwellTouched && wasDwellTouched) {
+    if(isDwelling && !dwellClickTriggered) {
+      Serial.println("❌ Dwell Click CANCELLED");
+    }
+    isDwelling = false;
+    dwellClickTriggered = false;
+  }
+  
+  wasDwellTouched = dwellTouched;
 }
 
 void updateIdleDetection() {
-  // Check for any activity
   bool hasActivity = false;
   
-  // Check button presses
-  if(digitalRead(LEFT_CLICK_PIN) == HIGH || digitalRead(RIGHT_CLICK_PIN) == HIGH) {
+  if(digitalRead(LEFT_CLICK_PIN) == HIGH || 
+     digitalRead(RIGHT_CLICK_PIN) == HIGH ||
+     digitalRead(SCROLL_TOUCH_PIN) == HIGH ||
+     digitalRead(DWELL_TOUCH_PIN) == HIGH) {
     hasActivity = true;
   }
   
-  // Check gyro movement
   sensors_event_t a, g, temp;
   if(mpu.getEvent(&a, &g, &temp)) {
     if(abs(g.gyro.x * MOUSE_SENSITIVITY) > 2 || abs(g.gyro.y * MOUSE_SENSITIVITY) > 2) {
@@ -167,7 +225,6 @@ void updateIdleDetection() {
     }
   }
   
-  // Check connection state changes
   if(bleMouse.isConnected() != wasConnected) {
     hasActivity = true;
   }
@@ -176,227 +233,217 @@ void updateIdleDetection() {
     lastActivity = millis();
     if(isIdle) {
       isIdle = false;
-      currentMode = STATUS_MODE;
       Serial.println("Exiting idle mode");
     }
   } else {
     if(!isIdle && (millis() - lastActivity > IDLE_TIMEOUT)) {
       isIdle = true;
-      currentMode = COOLIE_MODE;
-      initCoolieAnimation();
-      Serial.println("Entering idle mode - Coolie animation");
+      Serial.println("Entering idle mode");
     }
   }
 }
 
-void drawCoolieAnimation() {
-  unsigned long currentTime = millis();
-  
-  // Update Coolie stage progression
-  if(currentTime - coolieTimer > COOLIE_STAGE_DURATION) {
-    coolieStage++;
-    coolieTimer = currentTime;
+// ============ AESTHETIC UI FUNCTIONS ============
+
+void drawClickIndicators() {
+  // Left click indicator (L)
+  if(isLeftPressed || leftClickFade > 0) {
+    // Large L box on left side
+    int brightness = isLeftPressed ? 255 : leftClickFade;
+    int boxSize = isLeftPressed ? 28 : 24;
+    int yPos = 18;
     
-    // Reset after full logo + sparkles
-    if(coolieStage > 8) {
-      coolieStage = 0;
-      // Reset sparkles
-      for(int i = 0; i < 5; i++) {
-        sparkleX[i] = random(20, 108);
-        sparkleY[i] = random(20, 50);
-        sparkleActive[i] = false;
-      }
-    }
+    // Draw rounded box
+    display.fillRoundRect(5, yPos, boxSize, boxSize, 4, SSD1306_WHITE);
+    display.fillRoundRect(7, yPos+2, boxSize-4, boxSize-4, 3, SSD1306_BLACK);
+    
+    // Draw L
+    display.setTextSize(2);
+    display.setCursor(12, yPos+6);
+    display.println("L");
+    
+    if(leftClickFade > 0) leftClickFade -= 15;
   }
   
-  // Draw title
+  // Right click indicator (R)
+  if(isRightPressed || rightClickFade > 0) {
+    int brightness = isRightPressed ? 255 : rightClickFade;
+    int boxSize = isRightPressed ? 28 : 24;
+    int yPos = 18;
+    
+    // Draw rounded box on right side
+    display.fillRoundRect(95, yPos, boxSize, boxSize, 4, SSD1306_WHITE);
+    display.fillRoundRect(97, yPos+2, boxSize-4, boxSize-4, 3, SSD1306_BLACK);
+    
+    // Draw R
+    display.setTextSize(2);
+    display.setCursor(101, yPos+6);
+    display.println("R");
+    
+    if(rightClickFade > 0) rightClickFade -= 15;
+  }
+}
+
+void drawScrollUI() {
+  display.clearDisplay();
+  
+  // Title
   display.setTextSize(1);
-  display.setCursor(35, 5);
-  display.println("COOLIE");
-  display.drawLine(25, 15, 103, 15, SSD1306_WHITE);
+  display.setCursor(28, 2);
+  display.println("SCROLLING");
   
-  // Draw letters progressively
-  display.setTextSize(2);
-  int startX = 15;
-  int letterY = 25;
-  int letterSpacing = 18;
+  // Animated scroll arrows
+  int offset = (animationFrame / 4) % 12;
   
-  if(coolieStage >= 0) {
-    display.setCursor(startX, letterY);
-    display.print("C");
-    // Add glow effect
-    display.drawChar(startX-1, letterY-1, 'C', SSD1306_WHITE, SSD1306_BLACK, 2);
+  // Up arrow
+  display.fillTriangle(64, 20 - offset, 58, 26 - offset, 70, 26 - offset, SSD1306_WHITE);
+  
+  // Down arrow  
+  display.fillTriangle(64, 44 + offset, 58, 38 + offset, 70, 38 + offset, SSD1306_WHITE);
+  
+  // Center line with movement
+  for(int i = 0; i < 3; i++) {
+    int y = 28 + i*4 + (animationFrame % 4);
+    display.fillRect(62, y, 4, 2, SSD1306_WHITE);
   }
   
-  if(coolieStage >= 1) {
-    display.setCursor(startX + letterSpacing, letterY);
-    display.print("O");
-    display.drawChar(startX + letterSpacing-1, letterY-1, 'O', SSD1306_WHITE, SSD1306_BLACK, 2);
+  // Direction text
+  display.setTextSize(1);
+  display.setCursor(26, 54);
+  display.println("TILT TO SCROLL");
+  
+  display.display();
+}
+
+void drawDwellUI() {
+  display.clearDisplay();
+  
+  // Title
+  display.setTextSize(1);
+  display.setCursor(22, 2);
+  display.println("DWELL CLICK");
+  
+  unsigned long elapsedTime = millis() - dwellStartTime;
+  int progress = map(elapsedTime, 0, DWELL_TIME, 0, 100);
+  if(progress > 100) progress = 100;
+  
+  // Circular progress indicator
+  int centerX = 64;
+  int centerY = 32;
+  int radius = 18;
+  
+  // Draw outer circle
+  display.drawCircle(centerX, centerY, radius, SSD1306_WHITE);
+  display.drawCircle(centerX, centerY, radius-1, SSD1306_WHITE);
+  
+  // Draw progress arc (simplified as segments)
+  int segments = map(progress, 0, 100, 0, 16);
+  for(int i = 0; i < segments; i++) {
+    float angle = (i * 22.5) * PI / 180 - PI/2; // Start from top
+    int x1 = centerX + cos(angle) * (radius - 3);
+    int y1 = centerY + sin(angle) * (radius - 3);
+    int x2 = centerX + cos(angle) * (radius + 1);
+    int y2 = centerY + sin(angle) * (radius + 1);
+    display.drawLine(x1, y1, x2, y2, SSD1306_WHITE);
   }
   
-  if(coolieStage >= 2) {
-    display.setCursor(startX + letterSpacing*2, letterY);
-    display.print("O");
-    display.drawChar(startX + letterSpacing*2-1, letterY-1, 'O', SSD1306_WHITE, SSD1306_BLACK, 2);
+  // Center dot that grows
+  int dotSize = map(progress, 0, 100, 2, 8);
+  display.fillCircle(centerX, centerY, dotSize, SSD1306_WHITE);
+  
+  // Percentage text
+  display.setTextSize(1);
+  display.setCursor(52, 54);
+  display.print(progress);
+  display.println("%");
+  
+  display.display();
+}
+
+void drawIdleUI() {
+  display.clearDisplay();
+  
+  // Animated "AIR MOUSE" text with wave effect
+  const char* text = "AIR MOUSE";
+  int startX = 20;
+  int baseY = 28;
+  
+  display.setTextSize(1);
+  for(int i = 0; i < strlen(text); i++) {
+    int wave = sin((animationFrame + i * 10) * 0.1) * 4;
+    display.setCursor(startX + i * 11, baseY + wave);
+    display.print(text[i]);
   }
   
-  if(coolieStage >= 3) {
-    display.setCursor(startX + letterSpacing*3, letterY);
-    display.print("L");
-    display.drawChar(startX + letterSpacing*3-1, letterY-1, 'L', SSD1306_WHITE, SSD1306_BLACK, 2);
-  }
-  
-  if(coolieStage >= 4) {
-    display.setCursor(startX + letterSpacing*4, letterY);
-    display.print("I");
-    display.drawChar(startX + letterSpacing*4-1, letterY-1, 'I', SSD1306_WHITE, SSD1306_BLACK, 2);
-  }
-  
-  if(coolieStage >= 5) {
-    display.setCursor(startX + letterSpacing*5, letterY);
-    display.print("E");
-    display.drawChar(startX + letterSpacing*5-1, letterY-1, 'E', SSD1306_WHITE, SSD1306_BLACK, 2);
-  }
-  
-  // Add movie-style effects after full logo
-  if(coolieStage >= 6) {
-    // Draw underline with animation
-    int lineLength = (animationFrame / 2) % 100;
-    display.drawLine(15, 45, 15 + lineLength, 45, SSD1306_WHITE);
-    
-    // Add "MOVIE" text
-    display.setTextSize(1);
-    display.setCursor(45, 50);
-    display.println("MOVIE");
-    
-    // Activate sparkles
-    for(int i = 0; i < 3; i++) {
-      sparkleActive[i] = true;
+  // Floating particles
+  for(int i = 0; i < 8; i++) {
+    int x = (animationFrame * (i + 1)) % 128;
+    int y = 10 + (i * 6) % 44;
+    int size = (animationFrame + i * 20) % 3;
+    if(size > 0) {
+      display.fillCircle(x, y, 1, SSD1306_WHITE);
     }
   }
   
-  // Draw sparkles
-  if(coolieStage >= 7) {
-    for(int i = 0; i < 5; i++) {
-      if(sparkleActive[i]) {
-        int sparkleSize = (animationFrame + i*10) % 8;
-        if(sparkleSize < 4) {
-          // Draw sparkle as cross pattern
-          display.drawPixel(sparkleX[i], sparkleY[i], SSD1306_WHITE);
-          display.drawPixel(sparkleX[i]-1, sparkleY[i], SSD1306_WHITE);
-          display.drawPixel(sparkleX[i]+1, sparkleY[i], SSD1306_WHITE);
-          display.drawPixel(sparkleX[i], sparkleY[i]-1, SSD1306_WHITE);
-          display.drawPixel(sparkleX[i], sparkleY[i]+1, SSD1306_WHITE);
-        }
-        
-        // Move sparkles
-        if(animationFrame % 20 == 0) {
-          sparkleX[i] = random(15, 113);
-          sparkleY[i] = random(20, 50);
-        }
-      }
-    }
+  // Bottom status line
+  display.drawLine(20, 50, 108, 50, SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(42, 54);
+  display.println("READY");
+  
+  display.display();
+}
+
+void drawNormalUI() {
+  // Connection status at top
+  display.setTextSize(1);
+  
+  if(bleMouse.isConnected()) {
+    display.setCursor(32, 2);
+    display.println("CONNECTED");
+    // Pulse indicator
+    int pulse = (animationFrame / 6) % 4;
+    display.fillCircle(100, 5, 2 + pulse, SSD1306_WHITE);
+  } else {
+    display.setCursor(26, 2);
+    display.println("WAITING...");
+    // Scanning animation
+    int scanX = 20 + (animationFrame / 2) % 80;
+    display.fillCircle(scanX, 5, 2, SSD1306_WHITE);
   }
   
-  // Add film reel animation in corners
-  if(coolieStage >= 6) {
-    int reelFrame = (animationFrame / 3) % 8;
-    // Top left reel
-    display.drawCircle(8, 8, 4, SSD1306_WHITE);
-    for(int i = 0; i < 8; i++) {
-      if(i == reelFrame) {
-        float angle = i * PI / 4;
-        int x = 8 + cos(angle) * 2;
-        int y = 8 + sin(angle) * 2;
-        display.fillCircle(x, y, 1, SSD1306_WHITE);
-      }
-    }
-    
-    // Top right reel
-    display.drawCircle(120, 8, 4, SSD1306_WHITE);
-    for(int i = 0; i < 8; i++) {
-      if(i == reelFrame) {
-        float angle = i * PI / 4;
-        int x = 120 + cos(angle) * 2;
-        int y = 8 + sin(angle) * 2;
-        display.fillCircle(x, y, 1, SSD1306_WHITE);
-      }
-    }
-  }
+  // Separator line
+  display.drawLine(0, 12, 128, 12, SSD1306_WHITE);
+  
+  // Draw click indicators
+  drawClickIndicators();
+  
+  // Small feature indicators at bottom
+  display.setTextSize(1);
+  display.setCursor(2, 54);
+  display.print("SCR");
+  display.setCursor(96, 54);
+  display.print("DWEL");
+  
+  // Feature status dots
+  display.fillCircle(30, 57, 2, isScrollMode ? SSD1306_WHITE : SSD1306_BLACK);
+  display.drawCircle(30, 57, 2, SSD1306_WHITE);
+  
+  display.fillCircle(120, 57, 2, isDwelling ? SSD1306_WHITE : SSD1306_BLACK);
+  display.drawCircle(120, 57, 2, SSD1306_WHITE);
 }
 
 void updateDisplay() {
   display.clearDisplay();
   
-  if(currentMode == COOLIE_MODE) {
-    // Show Coolie logo animation when idle
-    drawCoolieAnimation();
+  if(isIdle) {
+    drawIdleUI();
+  } else if(isDwelling) {
+    drawDwellUI();
+  } else if(isScrollMode) {
+    drawScrollUI();
   } else {
-    // Show normal status interface
-    // Title with animated effect
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.print("ESP32 ");
-    
-    // Blinking "AIR MOUSE" text
-    if((millis() / 1000) % 2 == 0) {
-      display.print("AIR MOUSE");
-    } else {
-      display.print(">>> MOUSE");
-    }
-    
-    // Animated separator line
-    for(int x = 0; x < SCREEN_WIDTH; x += 4) {
-      if((x + (animationFrame / 2)) % 8 < 4) {
-        display.drawPixel(x, 10, SSD1306_WHITE);
-      }
-    }
-    
-    // Connection Status with animated indicator
-    display.setCursor(0, 16);
-    display.print("BLE: ");
-    if (bleMouse.isConnected()) {
-      display.println("CONNECTED");
-      // Animated bluetooth icon
-      int pulse = (animationFrame / 4) % 3;
-      display.fillCircle(100, 20, 2 + pulse, SSD1306_WHITE);
-      display.drawCircle(100, 20, 5 + pulse, SSD1306_WHITE);
-    } else {
-      display.println("NOT CONNECTED");
-      // Animated scanning dots
-      int scanPos = (animationFrame / 3) % 20;
-      display.fillCircle(90 + scanPos, 20, 1, SSD1306_WHITE);
-    }
-    
-    // Button status with icons
-    display.setCursor(0, 30);
-    display.print("L:");
-    if(isLeftPressed) {
-      display.println("PRESSED");
-      display.fillRect(0, 54, 8, 8, SSD1306_WHITE);
-    } else {
-      display.println("FREE");
-      display.drawRect(0, 54, 8, 8, SSD1306_WHITE);
-    }
-    
-    display.setCursor(0, 40);
-    display.print("R:");
-    if(isRightPressed) {
-      display.println("PRESSED");
-      display.fillRect(120, 54, 8, 8, SSD1306_WHITE);
-    } else {
-      display.println("FREE");
-      display.drawRect(120, 54, 8, 8, SSD1306_WHITE);
-    }
-    
-    // Status text
-    display.setCursor(12, 54);
-    display.setTextSize(1);
-    if(bleMouse.isConnected()) {
-      display.print("READY TO USE!");
-    } else {
-      display.print("PAIR DEVICE...");
-    }
+    drawNormalUI();
   }
   
   display.display();
@@ -405,41 +452,60 @@ void updateDisplay() {
 void loop() {
   bool connected = bleMouse.isConnected();
   
-  // Print connection state changes
   if (connected && !wasConnected) {
     Serial.println("✅ BLE Mouse Connected!");
     wasConnected = true;
+    lastActivity = millis();
   }
   if (!connected && wasConnected) {
     Serial.println("🔴 BLE Mouse Disconnected!");
     wasConnected = false;
   }
   
+  handleScrollMode();
+  handleDwellClick();
+  
   if (connected) {
-    // --- CURSOR MOVEMENT ---
     sensors_event_t a, g, temp;
     mpu.getEvent(&a, &g, &temp);
-    int dx = (g.gyro.x * MOUSE_SENSITIVITY);
-    int dy = (g.gyro.y * MOUSE_SENSITIVITY);
-    if (abs(dx) > 0 || abs(dy) > 0) {
-      bleMouse.move(dx, dy);
+    
+    if(isScrollMode) {
+      int scrollAmount = -(g.gyro.y * SCROLL_SENSITIVITY);
+      if (abs(scrollAmount) > 1) {
+        bleMouse.move(0, 0, scrollAmount);
+        lastActivity = millis();
+      }
+    } else {
+      int dx = (g.gyro.x * MOUSE_SENSITIVITY);
+      int dy = (g.gyro.y * MOUSE_SENSITIVITY);
+      if (abs(dx) > 0 || abs(dy) > 0) {
+        bleMouse.move(dx, dy);
+        lastActivity = millis();
+      }
     }
     
-    // --- CLICK HANDLING ---
+    // Left click handling
     if (digitalRead(LEFT_CLICK_PIN) == HIGH) {
       if (!isLeftPressed) {
         bleMouse.press(MOUSE_LEFT);
         isLeftPressed = true;
+        leftClickFade = 255;
+        lastLeftClick = millis();
+        lastActivity = millis();
       }
     } else if (isLeftPressed) {
       bleMouse.release(MOUSE_LEFT);
       isLeftPressed = false;
     }
     
+    // Right click handling
     if (digitalRead(RIGHT_CLICK_PIN) == HIGH) {
       if (!isRightPressed) {
         bleMouse.press(MOUSE_RIGHT);
         isRightPressed = true;
+        rightClickFade = 255;
+        lastRightClick = millis();
+        lastActivity = millis();
       }
     } else if (isRightPressed) {
       bleMouse.release(MOUSE_RIGHT);
@@ -447,11 +513,10 @@ void loop() {
     }
   }
   
-  // Update animations and display
   unsigned long currentTime = millis();
   if (currentTime - lastDisplayUpdate >= DISPLAY_UPDATE_INTERVAL) {
-    updateIdleDetection(); // Check if we should switch modes
-    animationFrame++; // Keep animations running
+    updateIdleDetection();
+    animationFrame++;
     updateDisplay();
     lastDisplayUpdate = currentTime;
   }
